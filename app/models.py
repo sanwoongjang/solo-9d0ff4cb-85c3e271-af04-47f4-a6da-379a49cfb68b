@@ -188,3 +188,90 @@ class Health(BaseModel):
     status: str
     db_path: str
     stale_reset_on_startup: dict[str, int] | None = None
+
+
+# ------------------------------------------------------- VRAM tier planning
+
+
+class VramTier(BaseModel):
+    """One merged adjacent MB range sharing the same trial outcome."""
+
+    lower_mb: int = Field(..., description="档位区间下限（含，整数 MB）")
+    upper_mb: int = Field(..., description="档位区间上限（含，整数 MB）")
+    limit_mb: int = Field(
+        ...,
+        description="本档试算使用的固定上限（取区间下限作为代表值；"
+        "dispatch_count/new_oversized_count 在整个 [lower_mb, upper_mb] 内相同）",
+    )
+    dispatch_count: int = Field(
+        ...,
+        description="派发批次数（节点调用次数）；显存不足的 OOM 批次也计 1 次",
+    )
+    new_oversized_count: int = Field(
+        ...,
+        description="新增单篇超限数：当前 pending/processing 文档中，"
+        "缩批到 1 仍放不下而会被记为 document_exceeds_vram_limit 的篇数",
+    )
+    can_complete: bool = Field(
+        ..., description="new_oversized_count == 0：剩余文档能否全部成功跑完"
+    )
+    document_dispatch_count: int = Field(
+        ...,
+        description="代表上限(limit_mb)下的逐篇派发篇次（等价真实 "
+        "dispatch_log 新增行数，缩批重试会重复计数）",
+    )
+    final_batch_size: int = Field(
+        ..., description="代表上限试算结束后缩批得到的批大小（续跑会沿用）"
+    )
+    would_succeed_count: int = Field(..., description="试算中会成功的篇数")
+    would_fail_count: int = Field(..., description="同 new_oversized_count")
+
+
+class VramPlanOut(BaseModel):
+    job_id: str
+    read_only: bool = True
+    node_called: bool = Field(False, description="试算全程不调用节点")
+    dispatch_logs_written: int = Field(
+        0, description="试算全程不写派发流水（固定为 0）"
+    )
+
+    min_mb: int = Field(..., description="请求区间下限（含）")
+    max_mb: int = Field(..., description="请求区间上限（含）")
+
+    current_batch_size: int = Field(
+        ..., description="作业已提交进度中的当前批大小（缩批后的值），试算起点"
+    )
+    initial_batch_size: int
+    model_resident_mb: int
+
+    trial_document_count: int = Field(
+        ..., description="参与试算的 pending+processing 文档数（>200 拒绝）"
+    )
+    pending_count: int
+    processing_count: int
+    skipped_succeeded_count: int = Field(
+        ..., description="已有结果、跳过的文档数"
+    )
+    skipped_failed_count: int = Field(
+        ..., description="已有失败记录、跳过的文档数"
+    )
+
+    tier_count: int
+    tiers: list[VramTier] = Field(
+        ..., description="覆盖整个区间、按两个计数合并相邻同值档位后的结果"
+    )
+    completable_tiers: list[VramTier] = Field(
+        ..., description="其中 can_complete=true（无新增单篇超限）的档位"
+    )
+
+
+class VramPlanRequestBody(BaseModel):
+    """Optional JSON body for the POST alias of the read-only planner."""
+
+    job_id: str | None = None
+    min_mb: int | None = Field(default=None, ge=0)
+    max_mb: int | None = Field(default=None, ge=0)
+    lower_mb: int | None = Field(default=None, ge=0)
+    upper_mb: int | None = Field(default=None, ge=0)
+    vram_min_mb: int | None = Field(default=None, ge=0)
+    vram_max_mb: int | None = Field(default=None, ge=0)

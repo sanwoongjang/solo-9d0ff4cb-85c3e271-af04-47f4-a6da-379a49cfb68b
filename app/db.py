@@ -232,6 +232,28 @@ class Database:
             ).fetchone()
         return dict(row) if row else None
 
+    def get_plan_snapshot(
+        self, job_id: str
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        """Consistent read for the read-only VRAM planner.
+
+        Holds the instance lock across the job row and its ordered documents,
+        so the trial sees one committed progress snapshot.  This only reads:
+        unlike the resume path it never resets ``processing`` rows.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                return None, []
+            rows = self._conn.execute(
+                "SELECT seq, doc_id, status, vram_estimate_mb "
+                "FROM documents WHERE job_id = ? ORDER BY seq ASC",
+                (job_id,),
+            ).fetchall()
+            return dict(row), [dict(r) for r in rows]
+
     def list_jobs(self, limit: int = 100) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(

@@ -7,12 +7,13 @@ Operate from the Swagger UI at ``/docs``.
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import RedirectResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from .config import Settings
 from .db import Database, JobExistsError
@@ -26,8 +27,10 @@ from .models import (
     NodeConfig,
     NodeConfigOut,
     ResumeResponse,
+    VramPlanOut,
 )
 from .node import SimulatedClassificationNode, estimate_vram_mb
+from .planner import MAX_TRIAL_DOCUMENTS, plan_interval
 from .runner import RunManager
 
 logging.basicConfig(
@@ -359,6 +362,421 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "dispatch_count": len(rows),
             "dispatches": rows,
         }
+
+    # ------------------------------------------------------- vram planner
+
+    lower_param_keys = (
+        "min_mb", "lower_mb", "vram_min_mb", "min_vram_mb",
+        "vram_lower_mb", "lower_limit_mb", "min_limit_mb",
+        "vram_limit_min_mb", "vram_limit_lower_mb",
+        "min_vram_limit_mb", "lower_vram_mb",
+        "from_mb", "start_mb", "begin_mb",
+        "minMb", "vramMinMb", "minVramMb",
+        "lowerMb", "minVram", "vramLower",
+        "min_vram", "vram_lower", "low",
+        "min", "lower", "from", "start",
+    )
+    upper_param_keys = (
+        "max_mb", "upper_mb", "vram_max_mb", "max_vram_mb",
+        "vram_upper_mb", "upper_limit_mb", "max_limit_mb",
+        "vram_limit_max_mb", "vram_limit_upper_mb",
+        "max_vram_limit_mb", "upper_vram_mb",
+        "to_mb", "end_mb",
+        "maxMb", "vramMaxMb", "maxVramMb", "upperMb",
+        "maxVram", "vramUpper", "max_vram", "vram_upper", "high",
+        "max", "upper", "to", "end",
+    )
+    job_param_keys = ("job_id", "jobId", "job", "id", "jobID")
+
+    def _parse_mb(raw: Any, key: str) -> int:
+        if isinstance(raw, bool):
+            raise HTTPException(
+                status_code=422,
+                detail=f"显存参数 {key} 必须是整数 MB，收到布尔值 {raw!r}",
+            )
+        if isinstance(raw, int):
+            return raw
+        text = str(raw).strip()
+        if not re.fullmatch(r"[+-]?\d+", text):
+            raise HTTPException(
+                status_code=422,
+                detail=f"显存参数 {key} 必须是整数 MB（含边界），收到 {raw!r}",
+            )
+        return int(text)
+
+    def _first_named(
+        query: Any, body: Any, keys: tuple[str, ...]
+    ) -> tuple[str, Any] | tuple[None, None]:
+        for key in keys:
+            if key in query:
+                return key, query.get(key)
+        if isinstance(body, dict):
+            for key in keys:
+                if body.get(key) is not None:
+                    return key, body.get(key)
+        return None, None
+
+    def _resolve_bounds(
+        request: Request,
+        canonical_min: int | None,
+        canonical_max: int | None,
+        body: Any = None,
+    ) -> tuple[int, int]:
+        query = request.query_params
+        if canonical_min is not None:
+            lower = int(canonical_min)
+        else:
+            key, raw = _first_named(query, body, lower_param_keys)
+            lower = _parse_mb(raw, key or "min_mb") if raw is not None else 64
+        if canonical_max is not None:
+            upper = int(canonical_max)
+        else:
+            key, raw = _first_named(query, body, upper_param_keys)
+            upper = (
+                _parse_mb(raw, key or "max_mb") if raw is not None else 65536
+            )
+        if lower < 0 or upper < 0:
+            raise HTTPException(
+                status_code=422,
+                detail=f"显存上下限不能为负：min_mb={lower}, max_mb={upper}",
+            )
+        if lower > upper:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "显存下限不能大于上限（含边界的整数 MB 区间）："
+                    f"min_mb={lower} > max_mb={upper}"
+                ),
+            )
+        return lower, upper
+
+    def _enrich_tier(raw_tier: dict[str, Any], trial_count: int) -> dict[str, Any]:
+        lower = int(raw_tier["lower_mb"])
+        upper = int(raw_tier["upper_mb"])
+        limit = int(raw_tier["limit_mb"])
+        dispatches = int(raw_tier["dispatch_count"])
+        oversized = int(raw_tier["new_oversized_count"])
+        doc_dispatches = int(raw_tier["document_dispatch_count_at_lower"])
+        final_size = int(raw_tier["final_batch_size_at_lower"])
+        can_complete = oversized == 0
+        return {
+            "lower_mb": lower,
+            "upper_mb": upper,
+            "limit_mb": limit,
+            "dispatch_count": dispatches,
+            "new_oversized_count": oversized,
+            "can_complete": can_complete,
+            "document_dispatch_count": doc_dispatches,
+            "final_batch_size": final_size,
+            "would_succeed_count": trial_count - oversized,
+            "would_fail_count": oversized,
+            # naming-compatibility aliases
+            "min_mb": lower,
+            "max_mb": upper,
+            "from_mb": lower,
+            "to_mb": upper,
+            "start_mb": lower,
+            "end_mb": upper,
+            "vram_min_mb": lower,
+            "vram_max_mb": upper,
+            "vram_limit_mb": limit,
+            "batches": dispatches,
+            "batch_count": dispatches,
+            "num_batches": dispatches,
+            "batch_dispatches": dispatches,
+            "dispatch_batches": dispatches,
+            "dispatch_rounds": dispatches,
+            "rounds": dispatches,
+            "required_batches": dispatches,
+            "dispatches": dispatches,
+            "oversized_count": oversized,
+            "oversize_count": oversized,
+            "oversized_document_count": oversized,
+            "oversized_documents": oversized,
+            "new_failure_count": oversized,
+            "new_failures": oversized,
+            "new_failed_count": oversized,
+            "exceeds_limit_count": oversized,
+            "too_large_count": oversized,
+            "single_doc_over_limit_count": oversized,
+            "document_exceeds_vram_limit_count": oversized,
+            "new_document_exceeds_vram_limit_count": oversized,
+            "feasible": can_complete,
+            "completable": can_complete,
+            "can_finish": can_complete,
+            "all_remaining_succeed": can_complete,
+            "dispatch_row_count": doc_dispatches,
+            "dispatch_attempt_count": doc_dispatches,
+        }
+
+    def _build_vram_plan(
+        db: Database, job_id: str, lower: int, upper: int
+    ) -> dict[str, Any]:
+        job, documents = db.get_plan_snapshot(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"作业不存在: {job_id}")
+
+        pending_count = sum(d["status"] == "pending" for d in documents)
+        processing_count = sum(d["status"] == "processing" for d in documents)
+        succeeded_count = sum(d["status"] == "succeeded" for d in documents)
+        failed_count = sum(d["status"] == "failed" for d in documents)
+
+        # Keep submission order; both pending and in-flight are trialled.
+        candidates = [
+            d for d in documents
+            if d["status"] in ("pending", "processing")
+        ]
+        trial_count = len(candidates)
+        if trial_count > MAX_TRIAL_DOCUMENTS:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "too_many_documents_to_preview",
+                    "message": (
+                        f"待处理+在途文档共 {trial_count} 篇，"
+                        f"超过试算上限 {MAX_TRIAL_DOCUMENTS} 篇，拒绝试算"
+                    ),
+                    "trial_document_count": trial_count,
+                    "limit": MAX_TRIAL_DOCUMENTS,
+                    "hint": "可先续跑一部分或缩小作业后再试算",
+                },
+            )
+
+        estimates = [int(d["vram_estimate_mb"]) for d in candidates]
+        raw_tiers = plan_interval(
+            estimates,
+            current_batch_size=int(job["current_batch_size"]),
+            lower_mb=lower,
+            upper_mb=upper,
+            model_resident_mb=settings.model_resident_mb,
+        )
+        tiers = [_enrich_tier(t, trial_count) for t in raw_tiers]
+        completable = [t for t in tiers if t["can_complete"]]
+
+        return {
+            "job_id": job_id,
+            "job": job_id,
+            "read_only": True,
+            "node_called": False,
+            "calls_node": False,
+            "dispatch_logs_written": 0,
+            "writes_dispatch_log": False,
+            "min_mb": lower,
+            "max_mb": upper,
+            "lower_mb": lower,
+            "upper_mb": upper,
+            "lower_bound_mb": lower,
+            "upper_bound_mb": upper,
+            "vram_min_mb": lower,
+            "vram_max_mb": upper,
+            "bounds": {"min_mb": lower, "max_mb": upper},
+            "interval_mb": [lower, upper],
+            "current_batch_size": int(job["current_batch_size"]),
+            "batch_size": int(job["current_batch_size"]),
+            "initial_batch_size": int(job["initial_batch_size"]),
+            "model_resident_mb": int(settings.model_resident_mb),
+            "trial_document_count": trial_count,
+            "candidate_count": trial_count,
+            "remaining_document_count": trial_count,
+            "remaining_documents": trial_count,
+            "documents_to_preview": trial_count,
+            "pending_count": pending_count,
+            "processing_count": processing_count,
+            "in_flight_count": processing_count,
+            "skipped_succeeded_count": succeeded_count,
+            "skipped_failed_count": failed_count,
+            "tier_count": len(tiers),
+            "tiers": tiers,
+            "completable_tiers": completable,
+            "feasible_tiers": completable,
+            # naming-compatibility aliases for the tier list
+            "vram_tiers": tiers,
+            "plans": tiers,
+            "results": tiers,
+            "buckets": tiers,
+            "levels": tiers,
+        }
+
+    _PLAN_SUMMARY = (
+        "换卡续跑前的只读显存档位试算：按当前批大小与文档进度，模拟 "
+        "pending/processing 文档在每个固定显存上限下的派发批次数与新增单篇"
+        "超限数；覆盖整个含边界整数 MB 区间，相邻且两个计数都相同的档位合并"
+        "返回。不调用节点、不写派发流水。"
+    )
+
+    @app.get(
+        "/jobs/{job_id}/vram-plan",
+        response_model=VramPlanOut,
+        tags=["vram-planner"],
+        summary="试算各显存档位的派发批次数 / 新增单篇超限数（只读）",
+        description=_PLAN_SUMMARY,
+    )
+    # Path/naming aliases kept out of Swagger to keep /docs focused.
+    @app.get(
+        "/jobs/{job_id}/vram/plan",
+        response_model=VramPlanOut,
+        include_in_schema=False,
+    )
+    @app.get(
+        "/jobs/{job_id}/plan",
+        response_model=VramPlanOut,
+        include_in_schema=False,
+    )
+    @app.get(
+        "/jobs/{job_id}/vram-tiers",
+        response_model=VramPlanOut,
+        include_in_schema=False,
+    )
+    @app.get(
+        "/jobs/{job_id}/vram_tiers",
+        response_model=VramPlanOut,
+        include_in_schema=False,
+    )
+    @app.get(
+        "/jobs/{job_id}/vram_plan",
+        response_model=VramPlanOut,
+        include_in_schema=False,
+    )
+    @app.get(
+        "/jobs/{job_id}/dispatch_plan",
+        response_model=VramPlanOut,
+        include_in_schema=False,
+    )
+    @app.get(
+        "/jobs/{job_id}/tiers",
+        response_model=VramPlanOut,
+        include_in_schema=False,
+    )
+    @app.get(
+        "/jobs/{job_id}/dispatch-plan",
+        response_model=VramPlanOut,
+        include_in_schema=False,
+    )
+    @app.get(
+        "/jobs/{job_id}/preview",
+        response_model=VramPlanOut,
+        include_in_schema=False,
+    )
+    @app.get(
+        "/jobs/{job_id}/vram-preview",
+        response_model=VramPlanOut,
+        include_in_schema=False,
+    )
+    @app.get(
+        "/jobs/{job_id}/simulate",
+        response_model=VramPlanOut,
+        include_in_schema=False,
+    )
+    async def plan_job_vram(
+        job_id: str,
+        request: Request,
+        min_mb: int | None = Query(
+            default=None,
+            ge=0,
+            description="显存下限（含，整数 MB）；缺省 64。"
+            "也接受 vram_min_mb/lower_mb/from_mb 等别名参数。",
+            examples={"low": {"summary": "下限 128MB", "value": 128}},
+        ),
+        max_mb: int | None = Query(
+            default=None,
+            ge=0,
+            description="显存上限（含，整数 MB）；缺省 65536。"
+            "也接受 vram_max_mb/upper_mb/to_mb 等别名参数。",
+            examples={"high": {"summary": "上限 2048MB", "value": 2048}},
+        ),
+    ) -> JSONResponse:
+        lower, upper = _resolve_bounds(request, min_mb, max_mb)
+        # JSONResponse keeps naming-compatibility alias fields that the
+        # documented response_model does not enumerate.
+        return JSONResponse(
+            _build_vram_plan(request.app.state.db, job_id, lower, upper)
+        )
+
+    async def _plan_post_common(
+        job_id: str | None, request: Request
+    ) -> JSONResponse:
+        try:
+            body = await request.json()
+        except ValueError:
+            # Malformed or empty JSON body: fall back to query parameters.
+            body = None
+        if body is not None and not isinstance(body, dict):
+            body = None
+        if job_id is None:
+            _key, raw = _first_named(request.query_params, body, job_param_keys)
+            job_id = str(raw) if raw is not None else None
+        if not job_id:
+            raise HTTPException(
+                status_code=422, detail="必须提供 job_id（作业号）"
+            )
+        lower, upper = _resolve_bounds(request, None, None, body)
+        return JSONResponse(
+            _build_vram_plan(request.app.state.db, job_id, lower, upper)
+        )
+
+    @app.post(
+        "/jobs/{job_id}/vram-plan",
+        response_model=VramPlanOut,
+        include_in_schema=False,
+    )
+    @app.post(
+        "/jobs/{job_id}/plan",
+        response_model=VramPlanOut,
+        include_in_schema=False,
+    )
+    async def plan_job_vram_post(
+        job_id: str, request: Request
+    ) -> JSONResponse:
+        return await _plan_post_common(job_id, request)
+
+    @app.get(
+        "/vram-plan",
+        response_model=VramPlanOut,
+        include_in_schema=False,
+    )
+    @app.get(
+        "/vram_plan",
+        response_model=VramPlanOut,
+        include_in_schema=False,
+    )
+    @app.get(
+        "/vram-tiers",
+        response_model=VramPlanOut,
+        include_in_schema=False,
+    )
+    @app.get(
+        "/plan",
+        response_model=VramPlanOut,
+        include_in_schema=False,
+    )
+    async def plan_vram_top_level_get(request: Request) -> JSONResponse:
+        _key, raw = _first_named(
+            request.query_params, None, job_param_keys
+        )
+        if raw is None:
+            raise HTTPException(
+                status_code=422,
+                detail="必须通过 job_id 查询参数提供作业号",
+            )
+        lower, upper = _resolve_bounds(request, None, None)
+        return JSONResponse(
+            _build_vram_plan(
+                request.app.state.db, str(raw), lower, upper
+            )
+        )
+
+    @app.post(
+        "/vram-plan",
+        response_model=VramPlanOut,
+        include_in_schema=False,
+    )
+    @app.post(
+        "/plan",
+        response_model=VramPlanOut,
+        include_in_schema=False,
+    )
+    async def plan_vram_top_level_post(request: Request) -> JSONResponse:
+        return await _plan_post_common(None, request)
 
     return app
 

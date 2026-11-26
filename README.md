@@ -159,6 +159,71 @@ loop:
 「单篇标记失败（少一篇 pending）」三者之一，因此不会死循环；
 除被判定为单篇超限的文档外，其余文档都会被推理。
 
+### 3.1 换卡前的显存档位试算（只读 `GET /jobs/{job_id}/vram-plan`）
+
+归档作业换一张不同显存的卡续跑前，先问：区间内每个显存档位能不能把剩下的
+文档分完、各要派几批、会新增几篇单篇超限。在 `/docs` 的
+**vram-planner** 分组里可直接填 `job_id / min_mb / max_mb` 试算。
+
+```bash
+curl -s "http://localhost:8000/jobs/JOB-DEMO-SHRINK/vram-plan?min_mb=128&max_mb=4096"
+```
+
+规则与实现（`app/planner.py`，纯函数、不碰节点、不写库）：
+
+- **同一份已提交进度**：起点批大小取 `jobs.current_batch_size`（已经缩到的值，
+  不是初始 `batch_size`）；文档估算直接用库里的 `vram_estimate_mb`。
+- **只试算未终态文档**：`pending` 与 `processing`（在途/孤儿认领）都按 `seq`
+  提交顺序参与；已有 `succeeded` 结果或 `failed` 记录的跳过。响应里分别给出
+  `pending_count / processing_count / skipped_succeeded_count /
+  skipped_failed_count`。
+- **待试算超过 200 篇直接 `422`**（`detail.error =
+  too_many_documents_to_preview`），阈值常量 `planner.MAX_TRIAL_DOCUMENTS`。
+- **每档一个固定上限**，完整复用上面的显存模型（`model_resident_mb +
+  Σ estimate`、严格 `>` 才 OOM、相等仍算放下）、节点的“前缀成功 + OOM”部分
+  成功，以及作业的 `size = max(1, size // 2)` 缩批与单篇失败规则。
+- **`dispatch_count` 按派发批次（节点调用次数）计**：一次认领/一次
+  `classify_batch` 算 1 次，**立刻 OOM 的不足批次也计入**。另给
+  `document_dispatch_count`（代表上限下的逐篇篇次，等价真实 `dispatch_log`
+  新增行数，缩批重试会重复计数）。
+- **`new_oversized_count`（新增单篇超限数）**：当前未终态文档里，缩到 1 仍
+  放不下、会被新记为 `document_exceeds_vram_limit` 的篇数；`can_complete`
+  即该数为 0。已有的 failed 是跳过项，不计入“新增”。
+- **覆盖整个含边界整数 MB 区间并合并相邻同值档**：每个返回档是
+  `[lower_mb, upper_mb]`（含端点），相邻、且
+  `(dispatch_count, new_oversized_count)` 完全相同的 MB 段合并成一档；各档
+  首尾相接铺满 `[min_mb, max_mb]`。`limit_mb` 是该档代表固定上限（取下限）。
+- **不逐 MB 重跑**：一次试算会回报当前路径上最小的 OOM 临界值
+  `resident + 某连续段 estimate 之和`；由于是严格 `>`，该 OOM 恰好在
+  `limit == 临界值` 时变成可放下，此前整段路径与两个计数都不变，于是直接跳到
+  该临界值再算。耗时只随结果变化次数增长，与区间宽度无关（200 篇、
+  `1..10^12MB` 也是约百毫秒级）。
+- **全程只读**：只调用新增的 `Database.get_plan_snapshot()`（单锁内读 job +
+  有序文档），不 reset `processing`、不 claim/release、不更新批大小、不插
+  `dispatch_log`、不调用节点。响应固定带 `read_only=true / node_called=false
+  / dispatch_logs_written=0`；可在试算前后比对 `/dispatches` 行数与文档状态。
+
+> **加大显存反而可能派更多批**，这不是算错：上限略增后，大批次里能多过一两篇，
+> OOM 点后移，缩批后可能拼成一对“加起来放不下”的新组合，于是再缩一级到 1，
+> 批次反而变多。一组确定性估算 `[346,121,189,292,75,297,79]`、
+> `current_batch_size=4`、常驻 128MB 的文档：
+>
+> | 固定上限 | dispatch_count | new_oversized |
+> | --- | --- | --- |
+> | 594MB | **4** | 0 |
+> | 595MB | **6**（显存更大，批次更多） | 0 |
+> | ≥609MB | 4 | 0 |
+>
+> 对 `?min_mb=580&max_mb=620`，合并结果正是
+> `[580,594]→4 批`、`[595,608]→6 批`、`[609,620]→4 批`。
+>
+> 兼容性：主路径/参数为 `/jobs/{job_id}/vram-plan?min_mb=&max_mb=`；同时附带
+> `/plan`、`/vram-tiers`、`/preview`、`/simulate` 等路径别名、
+> `vram_min_mb/lower_mb/from_mb` 等参数别名、POST JSON 别名与顶层
+> `GET/POST /vram-plan`，返回体里也带 `batches / batch_count /
+> oversized_count / feasible / vram_tiers / plans` 等同义字段（Swagger
+> schema 只列规范字段，别名字段在实际 JSON 中）。
+
 ### 模拟显存模型
 
 完全可观测，`GET /admin/node` 也会返回公式：
@@ -202,6 +267,7 @@ loop:
 | `GET /jobs/{job_id}` | **按提交顺序**返回每篇状态/分类/错误，以及作业计数、当前批大小、生效显存上限、进程内是否在跑 |
 | `POST /jobs/{job_id}/resume` | 按原作业号续跑；运行中调用安全去重；全终态时返回提示 |
 | `GET /jobs/{job_id}/dispatches` | 派发流水（批次号、当时上限、估算显存、时间），核对缩批/重复派发 |
+| `GET /jobs/{job_id}/vram-plan?min_mb=&max_mb=` | **换卡前只读试算**：各显存档位要派几批、会新增几篇单篇超限；相邻同值档位合并（详见 §3.1） |
 | `POST /demo/run` | 一键演示“部分成功→缩批→单篇失败→其余完成” |
 | `GET/PUT /admin/node` | 查看/调整显存上限与推理延迟 |
 
@@ -217,7 +283,7 @@ pip install -r requirements.txt
 pip install pytest httpx          # 仅自测需要
 
 uvicorn app.main:app --reload     # http://127.0.0.1:8000/docs
-python -m pytest -q               # 21 个单元/接口/并发/重启测试
+python -m pytest -q               # 39 个单元/接口/试算/并发/重启测试
 
 # 端到端：脚本会自起 uvicorn、跑三大场景、SIGKILL 后重启并并发 resume
 python scripts/selftest.py all
@@ -238,13 +304,14 @@ python scripts/selftest.py remote --base-url http://localhost:8000 \
 ```
 app/
   config.py    # 环境变量配置与显存模型常数
-  db.py        # SQLite schema、原子认领、终态排除、崩溃重置、派发流水
+  db.py        # SQLite schema、原子认领、终态排除、崩溃重置、派发流水、只读试算快照
   node.py      # 模拟分类节点：显存估算、部分结果 + OOM、确定性分类
   runner.py    # 缩批重试循环、单篇失败隔离、RunManager 并发去重
+  planner.py   # 只读显存档位试算：runner 规则的纯函数孪生 + 临界值跳跃合并
   models.py    # Pydantic schema（/docs 文档）
   demo.py      # 一键演示数据
   main.py      # FastAPI 路由 / lifespan / 序列化
-tests/         # pytest：节点、原子认领与多线程竞争、runner 重启/并发、HTTP API
+tests/         # pytest：节点、原子认领与多线程竞争、runner 重启/并发、HTTP API、档位试算
 scripts/
   selftest.py  # 零三方依赖的端到端自测（含 SIGKILL 重启 + 8 并发 resume）
 data/          # SQLite bind mount 目录（*.db 已 gitignore）
